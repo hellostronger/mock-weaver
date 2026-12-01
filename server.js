@@ -274,6 +274,14 @@ function sessionClearCookie() {
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
 }
 
+// 反代路径前缀（如 apisix /mock-sso）：proxy-rewrite 注入 X-Forwarded-Prefix，或 env MOCK_PUBLIC_BASE_PATH。
+// 内部跳转（/sso/login 等）必须带上它，否则会被宿主域名的其它路由接走。
+function publicBase(req) {
+  const fromHeader = String(req?.headers?.['x-forwarded-prefix'] ?? '').trim().replace(/\/+$/, '');
+  const fromEnv = String(process.env.MOCK_PUBLIC_BASE_PATH ?? '').trim().replace(/\/+$/, '');
+  return fromHeader || fromEnv;
+}
+
 function findUserById(id) {
   return store.users.find((u) => String(u.id) === String(id));
 }
@@ -291,7 +299,7 @@ function ssoActiveUsers() {
 }
 
 // 泛微登录页（模拟 OA 统一登录）：工号+密码表单 + 折叠的测试快捷通道（原选人页）
-function renderLoginPage(res, query, errorMsg) {
+function renderLoginPage(res, query, errorMsg, base = '') {
   const users = ssoActiveUsers();
   const rows = users
     .map(
@@ -331,7 +339,7 @@ function renderLoginPage(res, query, errorMsg) {
  <h2>泛微 OA</h2>
  <p class="sub">统一身份认证（Mock）</p>
 ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ''}
- <form method="POST" action="/sso/login">
+ <form method="POST" action="${escapeHtml(base)}/sso/login">
   <input type="hidden" name="redirect_uri" value="${ru}">
   <input type="hidden" name="state" value="${st}">
   <label>账号（工号）</label>
@@ -353,16 +361,17 @@ ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ''}
  </details>
 </div>
 <script>
+ const BASE = ${JSON.stringify(base)};
  function login(id){
    const u = new URL(location.href);
-   u.pathname = '/sso/oauth2.0/authorize';
+   u.pathname = BASE + '/sso/oauth2.0/authorize';
    u.searchParams.set('__pick', id);
    location.href = u.toString();
  }
  function pickCustom(e){
    e.preventDefault();
    const u = new URL(location.href);
-   u.pathname = '/sso/oauth2.0/authorize';
+   u.pathname = BASE + '/sso/oauth2.0/authorize';
    u.searchParams.set('__workcode', document.getElementById('wc').value.trim());
    const nm = document.getElementById('nm').value.trim();
    if (nm) u.searchParams.set('__name', nm);
@@ -402,7 +411,7 @@ async function handleAuthorize(req, res, url) {
   const redirectUri = url.searchParams.get('redirect_uri') || '';
   const state = url.searchParams.get('state') || '';
   if (!redirectUri) {
-    return renderLoginPage(res, {}, '缺少 redirect_uri 参数');
+    return renderLoginPage(res, {}, '缺少 redirect_uri 参数', publicBase(req));
   }
 
   // 1) 快捷通道：选人 / 名单外工号 → 一步种会话并发 code
@@ -413,7 +422,7 @@ async function handleAuthorize(req, res, url) {
     if (user && ssoActiveUsers().includes(user)) {
       return issueCode(res, user.id, redirectUri, state, sessionSetCookie(createSession(user.id)));
     }
-    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '该用户不存在或不在职');
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '该用户不存在或不在职', publicBase(req));
   }
   if (customCode) {
     // 名单外工号：不落库，仅在本次授权会话内成立
@@ -424,9 +433,10 @@ async function handleAuthorize(req, res, url) {
   // 2) 正常链路：有 OA 会话 → 直接发 code（免感）；无会话 → 跳登录页
   const session = getSession(req);
   if (!session) {
+    const base = publicBase(req);
     return redirect(
       res,
-      `/sso/login?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`
+      `${base}/sso/login?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`
     );
   }
   return issueCode(res, session.userId, redirectUri, state);
@@ -434,6 +444,7 @@ async function handleAuthorize(req, res, url) {
 
 // 登录提交：校验工号（Mock 密码任意非空）→ 种会话 → 回 authorize 发 code
 async function handleLoginPost(req, res) {
+  const base = publicBase(req);
   const params = await readBodyParams(req);
   const workcode = String(params.workcode ?? '').trim();
   const password = String(params.password ?? '');
@@ -441,26 +452,26 @@ async function handleLoginPost(req, res) {
   const state = String(params.state ?? '');
 
   if (!workcode) {
-    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入工号');
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入工号', base);
   }
   if (!password) {
-    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入密码');
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入密码', base);
   }
   const user = ssoActiveUsers().find(
     (u) => String(u.workcode ?? '').trim() === workcode || String(u.loginid ?? '').trim() === workcode
   );
   if (!user) {
-    return renderLoginPage(res, { redirect_uri: redirectUri, state }, `工号 ${workcode} 不存在或不在职`);
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, `工号 ${workcode} 不存在或不在职`, base);
   }
 
   // Mock 不校验密码正确性（真实 OA 由泛微侧校验）；种 OA 会话后回 authorize 走免感发码
   const sid = createSession(user.id);
   if (redirectUri) {
-    const target = `${AUTHORIZE_PATH}?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+    const target = `${base}${AUTHORIZE_PATH}?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
     res.writeHead(302, { Location: target, 'Set-Cookie': sessionSetCookie(sid) });
     return res.end();
   }
-  res.writeHead(302, { Location: '/', 'Set-Cookie': sessionSetCookie(sid) });
+  res.writeHead(302, { Location: `${base}/`, 'Set-Cookie': sessionSetCookie(sid) });
   return res.end();
 }
 
@@ -731,7 +742,7 @@ const server = http.createServer(async (req, res) => {
       return renderLoginPage(res, {
         redirect_uri: url.searchParams.get('redirect_uri') || '',
         state: url.searchParams.get('state') || ''
-      });
+      }, '', publicBase(req));
     }
     if (pathname === '/sso/login' && req.method === 'POST') {
       return await handleLoginPost(req, res);
@@ -746,7 +757,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>泛微 OA</title></head>
 <body style="font-family:system-ui;text-align:center;margin-top:80px">
 <p>已退出泛微 OA 会话。</p>
-<p><a href="/">返回管理页</a></p>
+<p><a href="${escapeHtml(publicBase(req))}/">返回管理页</a></p>
 </body></html>`);
     }
     if (pathname === TOKEN_PATH && req.method === 'POST') {
