@@ -8,7 +8,10 @@
  *    - POST /api/hrm/resful/getHrmdepartmentWithPage
  *    - POST /api/hrm/resful/getHrmUserInfoWithPage
  * 2. OAuth2 登录（供 sso 服务 oauth2 provider 完成泛微 SSO）
- *    - GET  /sso/oauth2.0/authorize   （登录页：从已导入人员中点选）
+ *    - GET  /sso/oauth2.0/authorize   （有 OA 会话 → 直接发 code；无会话 → 跳 /sso/login）
+ *    - GET  /sso/login                （泛微登录页：工号+密码；登录成功种 OA 会话 cookie）
+ *    - POST /sso/login                （登录提交）
+ *    - GET  /sso/logout               （退出 OA 会话）
  *    - POST /sso/oauth2.0/accessToken
  *    - GET  /sso/oauth2.0/profile
  * 3. 管理 API + 管理页（/ ：CSV 导入 + 手动编辑分部/部门/人员）
@@ -229,6 +232,48 @@ function filterUsers(params) {
 const oauthCodes = new Map(); // code -> { userId, redirectUri, state, expiresAt }
 const oauthTokens = new Map(); // access_token -> { userId, expiresAt }
 
+// ---------------------------------------------------------------------------
+// 2.1 OA 会话（模拟泛微 OA 的登录态；内存态，进程重启即失效）
+// ---------------------------------------------------------------------------
+const SESSION_COOKIE = 'mw_sid';
+const sessions = new Map(); // sid -> { userId, expiresAt }
+const SESSION_TTL = 8 * 60 * 60 * 1000;
+
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '');
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+function createSession(userId) {
+  const sid = crypto.randomBytes(24).toString('hex');
+  sessions.set(sid, { userId, expiresAt: Date.now() + SESSION_TTL });
+  return sid;
+}
+
+function getSession(req) {
+  const sid = parseCookies(req)[SESSION_COOKIE];
+  if (!sid) return null;
+  const entry = sessions.get(sid);
+  if (!entry || entry.expiresAt < Date.now()) {
+    sessions.delete(sid);
+    return null;
+  }
+  return entry;
+}
+
+function sessionSetCookie(sid) {
+  return `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL / 1000)}`;
+}
+
+function sessionClearCookie() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
 function findUserById(id) {
   return store.users.find((u) => String(u.id) === String(id));
 }
@@ -245,6 +290,7 @@ function ssoActiveUsers() {
   );
 }
 
+// 泛微登录页（模拟 OA 统一登录）：工号+密码表单 + 折叠的测试快捷通道（原选人页）
 function renderLoginPage(res, query, errorMsg) {
   const users = ssoActiveUsers();
   const rows = users
@@ -257,41 +303,66 @@ function renderLoginPage(res, query, errorMsg) {
       </tr>`
     )
     .join('\n');
+  const ru = escapeHtml(query.redirect_uri || '');
+  const st = escapeHtml(query.state || '');
   const html = `<!doctype html>
-<html lang="zh"><head><meta charset="utf-8"><title>泛微 OA 登录（Mock）</title>
+<html lang="zh"><head><meta charset="utf-8"><title>泛微 OA - 统一登录</title>
 <style>
- body{font-family:system-ui,sans-serif;margin:40px auto;max-width:760px;color:#222}
- table{border-collapse:collapse;width:100%}
- th,td{border:1px solid #ddd;padding:6px 10px;text-align:left;font-size:14px}
- th{background:#f5f5f5}
+ body{font-family:system-ui,sans-serif;background:#eef1f5;margin:0;color:#222}
+ .card{background:#fff;max-width:420px;margin:72px auto;padding:36px 40px;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
+ h2{margin:0 0 6px;text-align:center;color:#0a6e5c}
+ .sub{text-align:center;color:#888;font-size:13px;margin-bottom:24px}
+ label{display:block;font-size:13px;color:#555;margin:14px 0 4px}
+ input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #ccc;border-radius:4px;font-size:14px}
  button{cursor:pointer}
- .hint{color:#888;font-size:13px}
- .err{color:#c00}
- form.inline{display:flex;gap:8px;margin-top:12px}
+ .btn{width:100%;margin-top:22px;padding:10px;background:#0a6e5c;color:#fff;border:none;border-radius:4px;font-size:15px}
+ .hint{color:#999;font-size:12px;margin-top:14px}
+ .err{color:#c00;font-size:13px}
+ details{margin-top:26px;border-top:1px dashed #ddd;padding-top:12px}
+ summary{color:#888;font-size:13px;cursor:pointer}
+ table{border-collapse:collapse;width:100%;margin-top:8px}
+ th,td{border:1px solid #ddd;padding:4px 8px;text-align:left;font-size:12px}
+ th{background:#f5f5f5}
+ form.inline{display:flex;gap:8px;margin-top:8px}
+ form.inline input{width:auto;flex:1}
+ form.inline button{padding:6px 12px}
 </style></head><body>
-<h2>泛微 OA 登录（Mock）</h2>
-<p class="hint">模拟泛微 OA 的统一登录页：选择下方在职人员即可完成 SSO 授权。<br/>
-redirect_uri=<code>${escapeHtml(query.redirect_uri || '')}</code> state=<code>${escapeHtml(query.state || '')}</code></p>
+<div class="card">
+ <h2>泛微 OA</h2>
+ <p class="sub">统一身份认证（Mock）</p>
 ${errorMsg ? `<p class="err">${escapeHtml(errorMsg)}</p>` : ''}
+ <form method="POST" action="/sso/login">
+  <input type="hidden" name="redirect_uri" value="${ru}">
+  <input type="hidden" name="state" value="${st}">
+  <label>账号（工号）</label>
+  <input name="workcode" placeholder="请输入工号" required>
+  <label>密码</label>
+  <input name="password" type="password" placeholder="请输入密码" required>
+  <button class="btn" type="submit">登 录</button>
+ </form>
+ <p class="hint">Mock 模式：密码任意非空即可登录。</p>
+ <details>
+  <summary>测试快捷通道（免表单，原选人页）</summary>
+  <table><thead><tr><th>工号</th><th>姓名</th><th>联系方式</th><th>操作</th></tr></thead>
+  <tbody>${rows || '<tr><td colspan="4">暂无在职人员，请先到 <a href="/">管理页</a> 导入</td></tr>'}</tbody></table>
+  <form class="inline" onsubmit="pickCustom(event)">
+   <input id="wc" placeholder="名单外工号，如 99999999" required>
+   <input id="nm" placeholder="姓名(可选)">
+   <button type="submit">登录</button>
+  </form>
+ </details>
+</div>
 <script>
  function login(id){
    const u = new URL(location.href);
+   u.pathname = '/sso/oauth2.0/authorize';
    u.searchParams.set('__pick', id);
    location.href = u.toString();
  }
-</script>
-<table><thead><tr><th>工号</th><th>姓名</th><th>联系方式</th><th>操作</th></tr></thead>
-<tbody>${rows || '<tr><td colspan="4">暂无在职人员，请先到 <a href="/">管理页</a> 导入</td></tr>'}</tbody></table>
-<h3>任意工号登录（模拟名单外用户）</h3>
-<form class="inline" onsubmit="pickCustom(event)">
-  <input id="wc" placeholder="工号，如 99999999" required>
-  <input id="nm" placeholder="姓名(可选)">
-  <button type="submit">登录</button>
-</form>
-<script>
  function pickCustom(e){
    e.preventDefault();
    const u = new URL(location.href);
+   u.pathname = '/sso/oauth2.0/authorize';
    u.searchParams.set('__workcode', document.getElementById('wc').value.trim());
    const nm = document.getElementById('nm').value.trim();
    if (nm) u.searchParams.set('__name', nm);
@@ -311,39 +382,86 @@ function escapeHtml(value) {
     .replace(/"/g, '&quot;');
 }
 
-async function handleAuthorize(req, res, url) {
-  const redirectUri = url.searchParams.get('redirect_uri') || '';
-  if (!redirectUri) {
-    return renderLoginPage(res, {}, '缺少 redirect_uri 参数');
-  }
-
-  // 1) 点选用户 → 发 code 并跳回 redirect_uri
-  const pickId = url.searchParams.get('__pick');
-  const customCode = url.searchParams.get('__workcode');
-  let userId = null;
-  if (pickId) {
-    const user = findUserById(pickId);
-    if (user && ssoActiveUsers().includes(user)) {
-      userId = user.id;
-    } else {
-      return renderLoginPage(res, { redirect_uri: redirectUri, state: url.searchParams.get('state') || '' }, '该用户不存在或不在职');
-    }
-  } else if (customCode) {
-    // 名单外工号：不落库，仅在本次授权会话内成立
-    userId = `__adhoc:${customCode}:${url.searchParams.get('__name') || ''}`;
-  } else {
-    return renderLoginPage(res, { redirect_uri: redirectUri, state: url.searchParams.get('state') || '' });
-  }
-
+// 发 code 并 302 回 redirect_uri（可选附带 Set-Cookie，用于登录时种会话）
+function issueCode(res, userId, redirectUri, state, setCookie) {
   const code = crypto.randomBytes(16).toString('hex');
   oauthCodes.set(code, {
     userId,
     redirectUri,
-    state: url.searchParams.get('state') || '',
+    state: state || '',
     expiresAt: Date.now() + 5 * 60 * 1000
   });
   const sep = redirectUri.includes('?') ? '&' : '?';
-  redirect(res, `${redirectUri}${sep}code=${code}&state=${encodeURIComponent(url.searchParams.get('state') || '')}`);
+  const headers = { Location: `${redirectUri}${sep}code=${code}&state=${encodeURIComponent(state || '')}` };
+  if (setCookie) headers['Set-Cookie'] = setCookie;
+  res.writeHead(302, headers);
+  res.end();
+}
+
+async function handleAuthorize(req, res, url) {
+  const redirectUri = url.searchParams.get('redirect_uri') || '';
+  const state = url.searchParams.get('state') || '';
+  if (!redirectUri) {
+    return renderLoginPage(res, {}, '缺少 redirect_uri 参数');
+  }
+
+  // 1) 快捷通道：选人 / 名单外工号 → 一步种会话并发 code
+  const pickId = url.searchParams.get('__pick');
+  const customCode = url.searchParams.get('__workcode');
+  if (pickId) {
+    const user = findUserById(pickId);
+    if (user && ssoActiveUsers().includes(user)) {
+      return issueCode(res, user.id, redirectUri, state, sessionSetCookie(createSession(user.id)));
+    }
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '该用户不存在或不在职');
+  }
+  if (customCode) {
+    // 名单外工号：不落库，仅在本次授权会话内成立
+    const userId = `__adhoc:${customCode}:${url.searchParams.get('__name') || ''}`;
+    return issueCode(res, userId, redirectUri, state, sessionSetCookie(createSession(userId)));
+  }
+
+  // 2) 正常链路：有 OA 会话 → 直接发 code（免感）；无会话 → 跳登录页
+  const session = getSession(req);
+  if (!session) {
+    return redirect(
+      res,
+      `/sso/login?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`
+    );
+  }
+  return issueCode(res, session.userId, redirectUri, state);
+}
+
+// 登录提交：校验工号（Mock 密码任意非空）→ 种会话 → 回 authorize 发 code
+async function handleLoginPost(req, res) {
+  const params = await readBodyParams(req);
+  const workcode = String(params.workcode ?? '').trim();
+  const password = String(params.password ?? '');
+  const redirectUri = String(params.redirect_uri ?? '');
+  const state = String(params.state ?? '');
+
+  if (!workcode) {
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入工号');
+  }
+  if (!password) {
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, '请输入密码');
+  }
+  const user = ssoActiveUsers().find(
+    (u) => String(u.workcode ?? '').trim() === workcode || String(u.loginid ?? '').trim() === workcode
+  );
+  if (!user) {
+    return renderLoginPage(res, { redirect_uri: redirectUri, state }, `工号 ${workcode} 不存在或不在职`);
+  }
+
+  // Mock 不校验密码正确性（真实 OA 由泛微侧校验）；种 OA 会话后回 authorize 走免感发码
+  const sid = createSession(user.id);
+  if (redirectUri) {
+    const target = `${AUTHORIZE_PATH}?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+    res.writeHead(302, { Location: target, 'Set-Cookie': sessionSetCookie(sid) });
+    return res.end();
+  }
+  res.writeHead(302, { Location: '/', 'Set-Cookie': sessionSetCookie(sid) });
+  return res.end();
 }
 
 function resolveAdhocUser(userId) {
@@ -609,6 +727,28 @@ const server = http.createServer(async (req, res) => {
     if (pathname === AUTHORIZE_PATH && req.method === 'GET') {
       return await handleAuthorize(req, res, url);
     }
+    if (pathname === '/sso/login' && req.method === 'GET') {
+      return renderLoginPage(res, {
+        redirect_uri: url.searchParams.get('redirect_uri') || '',
+        state: url.searchParams.get('state') || ''
+      });
+    }
+    if (pathname === '/sso/login' && req.method === 'POST') {
+      return await handleLoginPost(req, res);
+    }
+    if (pathname === '/sso/logout' && req.method === 'GET') {
+      const sid = parseCookies(req)[SESSION_COOKIE];
+      if (sid) sessions.delete(sid);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': sessionClearCookie()
+      });
+      return res.end(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>泛微 OA</title></head>
+<body style="font-family:system-ui;text-align:center;margin-top:80px">
+<p>已退出泛微 OA 会话。</p>
+<p><a href="/">返回管理页</a></p>
+</body></html>`);
+    }
     if (pathname === TOKEN_PATH && req.method === 'POST') {
       return await handleAccessToken(req, res);
     }
@@ -643,7 +783,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`[mock-weaver] listening on http://0.0.0.0:${PORT}`);
   console.log(`  HR sync:  POST /api/ec/dev/auth/applytoken, /api/hrm/resful/*`);
-  console.log(`  OAuth2:   GET ${AUTHORIZE_PATH} | POST ${TOKEN_PATH} | GET ${PROFILE_PATH}`);
+  console.log(`  OAuth2:   GET ${AUTHORIZE_PATH} | GET /sso/login | POST /sso/login | GET /sso/logout | POST ${TOKEN_PATH} | GET ${PROFILE_PATH}`);
   console.log(`  Admin UI: http://localhost:${PORT}/`);
   console.log(`  Data:     ${DATA_FILE}`);
 });
